@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import threading
 import uuid
 from datetime import datetime, timedelta, date
 from pathlib import Path
@@ -63,9 +64,32 @@ ALLOWED_EXTENSIONS = {".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
 MAX_FILE_SIZE = 15 * 1024 * 1024  # 15MB
 
 
+# Incidente de 2026-09-26: dois funcionários batendo ponto quase ao mesmo tempo faziam
+# duas threads (uvicorn roda os endpoints síncronos num threadpool) gravar o mesmo arquivo
+# JSON ao mesmo tempo sem trava nenhuma — write_text() de uma thread truncava o arquivo no
+# meio da escrita da outra, deixando sobra de bytes da escrita mais longa depois do JSON
+# válido da mais curta ("Extra data" no json.loads). Corrigido em duas frentes: trava
+# (RLock, protege contra corrida entre threads dentro do mesmo processo — só roda 1
+# instância/processo no Render, então isso basta) + escrita atômica (escreve em arquivo
+# temporário e troca com os.replace, que nunca deixa o arquivo real pela metade).
+_DATA_LOCK = threading.RLock()
+
+
 def _load(path: Path, default):
     if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
+        texto = path.read_text(encoding="utf-8")
+        if not texto.strip():
+            return default
+        try:
+            return json.loads(texto)
+        except json.JSONDecodeError:
+            # autorrecuperação: pega só o primeiro valor JSON válido do arquivo (o que a
+            # gravação atômica de fato deixou completo) e descarta qualquer lixo depois —
+            # cobre exatamente o caso "Extra data" do incidente de 2026-09-26. Resalva já
+            # limpo (com a trava/gravação atômica novas) pra não voltar a quebrar.
+            recovered, _ = json.JSONDecoder().raw_decode(texto)
+            _save(path, recovered)
+            return recovered
     bundled = _BUNDLED.get(path)
     if bundled and bundled.exists():
         return json.loads(bundled.read_text(encoding="utf-8"))
@@ -74,7 +98,11 @@ def _load(path: Path, default):
 
 def _save(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    texto = json.dumps(data, indent=2, ensure_ascii=False, default=str)
+    with _DATA_LOCK:
+        tmp = path.with_name(f"{path.name}.tmp{os.getpid()}-{threading.get_ident()}")
+        tmp.write_text(texto, encoding="utf-8")
+        os.replace(tmp, path)
 
 
 def load_employees() -> list[dict]:
@@ -405,42 +433,55 @@ def _proximo_tipo_intermediario(entries_hoje: list[dict]) -> str:
     return "retorno_intermediaria" if saidas > retornos else "saida_intermediaria"
 
 
-def _registrar_ponto(emp: dict, tipo: str) -> dict:
-    now = datetime.now(EMPRESA_TZ)
-    entries = load_entries()
+def _registrar_ponto(emp: dict, tipo_fn) -> dict:
+    # todo o ciclo leitura-decisão-escrita dentro da trava: fecha a janela de "lost update"
+    # entre dois funcionários batendo ponto quase ao mesmo tempo (cada um lia a lista antes
+    # do outro salvar, e a gravação de um sobrescrevia a do outro) — root cause do incidente
+    # de 2026-09-26. `tipo_fn` recebe as entradas de hoje já dentro da trava, pra decidir o
+    # próximo tipo com dado sempre atualizado, nunca com uma foto antiga da lista.
+    with _DATA_LOCK:
+        now = datetime.now(EMPRESA_TZ)
+        entries = load_entries()
 
-    # trava anti-duplicidade: clique/toque duplo (comum no celular) não pode virar
-    # dois registros — o segundo clique dentro da janela devolve 429 em vez de
-    # criar um registro fantasma que desalinharia o ciclo de marcações do dia
-    ultimo = max(
-        (e for e in entries if e["employee_id"] == emp["id"]),
-        key=lambda e: e["timestamp"],
-        default=None,
-    )
-    if ultimo:
-        segundos = (now - datetime.fromisoformat(ultimo["timestamp"])).total_seconds()
-        if 0 <= segundos < DUPLICATE_GUARD_SECONDS:
-            raise HTTPException(
-                429,
-                f"Ponto já registrado há {int(segundos)}s ({ultimo['tipo'].replace('_', ' ')}). Aguarde um momento antes de bater de novo.",
-            )
+        # trava anti-duplicidade: clique/toque duplo (comum no celular) não pode virar
+        # dois registros — o segundo clique dentro da janela devolve 429 em vez de
+        # criar um registro fantasma que desalinharia o ciclo de marcações do dia
+        ultimo = max(
+            (e for e in entries if e["employee_id"] == emp["id"]),
+            key=lambda e: e["timestamp"],
+            default=None,
+        )
+        if ultimo:
+            segundos = (now - datetime.fromisoformat(ultimo["timestamp"])).total_seconds()
+            if 0 <= segundos < DUPLICATE_GUARD_SECONDS:
+                raise HTTPException(
+                    429,
+                    f"Ponto já registrado há {int(segundos)}s ({ultimo['tipo'].replace('_', ' ')}). Aguarde um momento antes de bater de novo.",
+                )
 
-    entry = {
-        "id": _next_id(entries),
-        "employee_id": emp["id"],
-        "tipo": tipo,
-        "timestamp": now.isoformat(),
-        "data_local": now.date().isoformat(),
-        "origem": "funcionario",
-        "corrected": False,
-        "original_timestamp": None,
-        "correction_reason": None,
-        "corrected_by": None,
-        "corrected_at": None,
-    }
-    entries.append(entry)
-    save_entries(entries)
-    return entry
+        hoje = now.date().isoformat()
+        entries_hoje = sorted(
+            (e for e in entries if e["employee_id"] == emp["id"] and e["data_local"] == hoje),
+            key=lambda e: e["timestamp"],
+        )
+        tipo = tipo_fn(entries_hoje)
+
+        entry = {
+            "id": _next_id(entries),
+            "employee_id": emp["id"],
+            "tipo": tipo,
+            "timestamp": now.isoformat(),
+            "data_local": hoje,
+            "origem": "funcionario",
+            "corrected": False,
+            "original_timestamp": None,
+            "correction_reason": None,
+            "corrected_by": None,
+            "corrected_at": None,
+        }
+        entries.append(entry)
+        save_entries(entries)
+        return entry
 
 
 @app.get("/ponto/minha-jornada")
@@ -463,10 +504,9 @@ def status_hoje(user: dict = Depends(get_current_user)):
 @app.post("/ponto/bater")
 def bater_ponto(user: dict = Depends(get_current_user)):
     emp = require_employee_record(user)
-    tipo = _proximo_tipo_padrao(_today_entries(emp["id"]))
-    entry = _registrar_ponto(emp, tipo)
+    entry = _registrar_ponto(emp, _proximo_tipo_padrao)
     ts = datetime.fromisoformat(entry["timestamp"])
-    return {"comprovante": entry, "mensagem": f"Ponto registrado: {tipo.replace('_', ' ')} às {ts.strftime('%H:%M:%S')}"}
+    return {"comprovante": entry, "mensagem": f"Ponto registrado: {entry['tipo'].replace('_', ' ')} às {ts.strftime('%H:%M:%S')}"}
 
 
 @app.post("/ponto/bater-intermediario")
@@ -474,10 +514,9 @@ def bater_ponto_intermediario(user: dict = Depends(get_current_user)):
     """Saída/retorno intermediário — para quando o funcionário precisa sair no meio
     do expediente (ex: consulta médica) fora do horário de almoço."""
     emp = require_employee_record(user)
-    tipo = _proximo_tipo_intermediario(_today_entries(emp["id"]))
-    entry = _registrar_ponto(emp, tipo)
+    entry = _registrar_ponto(emp, _proximo_tipo_intermediario)
     ts = datetime.fromisoformat(entry["timestamp"])
-    return {"comprovante": entry, "mensagem": f"Ponto registrado: {tipo.replace('_', ' ')} às {ts.strftime('%H:%M:%S')}"}
+    return {"comprovante": entry, "mensagem": f"Ponto registrado: {entry['tipo'].replace('_', ' ')} às {ts.strftime('%H:%M:%S')}"}
 
 
 @app.get("/ponto/meus-registros")
