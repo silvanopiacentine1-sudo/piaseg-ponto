@@ -45,9 +45,12 @@ def hash_password(plain: str) -> str:
 
 
 def authenticate(username: str, password: str) -> Optional[dict]:
+    # login ignora maiúsculas/minúsculas e espaços nas pontas (celular costuma
+    # capitalizar a 1ª letra sozinho, ex: "Tatiane.Martinenghi@...")
+    alvo = (username or "").strip().lower()
     users = load_users()
     for u in users:
-        if u["username"] == username and verify_password(password, u["password_hash"]):
+        if u["username"].strip().lower() == alvo and verify_password(password, u["password_hash"]):
             return u
     return None
 

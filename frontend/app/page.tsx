@@ -21,7 +21,7 @@ function LoginForm() {
     try {
       const data = await apiJson<{ token: string; user: { name: string; username: string; role: "funcionario" | "admin" } }>("/auth/login", {
         method: "POST",
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({ username: username.trim().toLowerCase(), password }),
       });
       setSession(data.token, data.user.name, data.user.username, data.user.role);
       router.push(data.user.role === "admin" ? "/admin/funcionarios" : "/ponto");
@@ -53,6 +53,10 @@ function LoginForm() {
             <input
               type="text"
               required
+              autoCapitalize="none"
+              autoCorrect="off"
+              autoComplete="username"
+              spellCheck={false}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               className="w-full rounded-lg border border-gray-300 px-3 py-2 focus:outline-none focus:ring-2 focus:ring-twine"
